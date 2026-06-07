@@ -1,0 +1,426 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: false
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      tag_name:
+        required: false
+        type: string
+        default: ""
+
+# One deployment at a time per environment — queue, never cancel.
+concurrency:
+  group: deploy-${{ inputs.environment || (startsWith(github.ref, 'refs/tags/v') && 'prod' || 'dev') }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+env:
+  AWS_DEFAULT_REGION: us-east-1
+  NODE_VERSION: "20"
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+jobs:
+  # ─── 1. Detect changes & resolve environment ─────────────────────────────────
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      services:    ${{ steps.filter.outputs.services }}
+      infra:       ${{ steps.filter.outputs.infra }}
+      infra_drift: ${{ steps.drift.outputs.drift }}
+      environment: ${{ steps.ctx.outputs.environment }}
+      stack_name:  ${{ steps.ctx.outputs.stack_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve environment context
+        id: ctx
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" || \
+                "${{ github.event_name }}" == "workflow_call" ]]; then
+            ENV="${{ inputs.environment }}"
+            ENV="${ENV:-dev}"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            ENV="prod"
+          else
+            ENV="dev"
+          fi
+          STACK="FicctBoutiqueStack-Dev"
+          [[ "$ENV" == "prod" ]] && STACK="FicctBoutiqueStack-Prod"
+          echo "environment=$ENV"  >> "$GITHUB_OUTPUT"
+          echo "stack_name=$STACK" >> "$GITHUB_OUTPUT"
+          echo "Resolved: env=$ENV  stack=$STACK"
+
+      - name: Path filter
+        id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            infra:
+              - 'infra/**'
+            services:
+              - 'apps/**'
+              - 'packages/**'
+
+      - name: Install workspace deps (drift check)
+        if: github.event_name != 'pull_request'
+        run: npm ci
+
+      - name: Install infra deps (drift check)
+        if: github.event_name != 'pull_request'
+        run: npm ci
+        working-directory: infra
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name != 'pull_request'
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: CDK drift check
+        id: drift
+        if: github.event_name != 'pull_request'
+        run: |
+          STATUS=$(aws cloudformation describe-stacks \
+            --stack-name ${{ steps.ctx.outputs.stack_name }} \
+            --query 'Stacks[0].StackStatus' --output text 2>/dev/null \
+            || echo "DOES_NOT_EXIST")
+
+          if [[ "$STATUS" == "DOES_NOT_EXIST" ]]; then
+            echo "Stack not found — first deploy."
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DIFF=$(cd infra && npx cdk diff ${{ steps.ctx.outputs.stack_name }} \
+            -c environment=${{ steps.ctx.outputs.environment }} 2>&1 || true)
+
+          if echo "$DIFF" | grep -qE '\[\+\]|\[-\]|\[~\]'; then
+            echo "drift=true"  >> "$GITHUB_OUTPUT"
+          else
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set drift=false on PR
+        if: github.event_name == 'pull_request'
+        run: echo "drift=false" >> "$GITHUB_OUTPUT"
+
+  # ─── 2. Validate (PRs only — required status check) ──────────────────────────
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install workspace deps
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+        working-directory: apps/docs-api
+
+      - name: Type-check app
+        run: npx tsc --noEmit
+        working-directory: apps/docs-api
+
+      - name: Test
+        run: npm run test
+        working-directory: apps/docs-api
+
+      - name: Install infra deps
+        run: npm ci
+        working-directory: infra
+
+      - name: Type-check infra
+        run: npx tsc --noEmit
+        working-directory: infra
+
+  # ─── 3. Deploy infrastructure via CDK ────────────────────────────────────────
+  deploy-infra:
+    name: Deploy infra → ${{ needs.changes.outputs.environment }}
+    runs-on: ubuntu-latest
+    needs: changes
+    if: |
+      github.event_name != 'pull_request' && (
+        needs.changes.outputs.infra       == 'true' ||
+        needs.changes.outputs.infra_drift == 'true' ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'workflow_call'
+      )
+    environment: ${{ needs.changes.outputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install workspace deps
+        run: npm ci
+
+      - name: Install infra deps
+        run: npm ci
+        working-directory: infra
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      # Populate secret BEFORE CDK deploy so CloudFormation resolves real values.
+      # Only truly sensitive values live here — CORS and LOG_LEVEL have defaults in the stack.
+      - name: Create or update app secret in Secrets Manager
+        env:
+          DATABASE_URL:   ${{ secrets.DATABASE_URL }}
+          JWT_PUBLIC_KEY: ${{ secrets.JWT_PUBLIC_KEY }}
+        run: |
+          ENV="${{ needs.changes.outputs.environment }}"
+          SECRET_NAME="ficct-boutique/${ENV}/app"
+          SECRET_JSON=$(jq -n \
+            --arg db  "$DATABASE_URL" \
+            --arg jwt "$JWT_PUBLIC_KEY" \
+            '{DATABASE_URL:$db,JWT_PUBLIC_KEY:$jwt}')
+
+          if aws secretsmanager describe-secret --secret-id "$SECRET_NAME" &>/dev/null; then
+            aws secretsmanager put-secret-value \
+              --secret-id "$SECRET_NAME" \
+              --secret-string "$SECRET_JSON"
+            echo "✅ Secret updated: $SECRET_NAME"
+          else
+            aws secretsmanager create-secret \
+              --name "$SECRET_NAME" \
+              --description "Runtime config for ficct-boutique Lambda ($ENV)" \
+              --secret-string "$SECRET_JSON"
+            echo "✅ Secret created: $SECRET_NAME"
+          fi
+
+      - name: Ensure shared stack is deployed
+        working-directory: infra
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          STATUS=$(aws cloudformation describe-stacks \
+            --stack-name FicctBoutiqueSharedStack \
+            --query 'Stacks[0].StackStatus' --output text 2>/dev/null \
+            || echo "DOES_NOT_EXIST")
+
+          if [[ "$STATUS" == "DOES_NOT_EXIST" ]]; then
+            echo "Shared stack missing — deploying…"
+            npx cdk deploy FicctBoutiqueSharedStack --require-approval never
+          elif [[ "$STATUS" == *ROLLBACK* || "$STATUS" == *FAILED* ]]; then
+            echo "❌ Shared stack in '$STATUS' — manual intervention required."
+            exit 1
+          else
+            echo "✅ Shared stack exists ($STATUS)."
+          fi
+
+      - name: CDK deploy ${{ needs.changes.outputs.stack_name }}
+        working-directory: infra
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          npx cdk deploy ${{ needs.changes.outputs.stack_name }} \
+            -c environment=${{ needs.changes.outputs.environment }} \
+            --require-approval never
+
+  # ─── 4. Deploy Lambda code (fast path — only when apps/ changed) ──────────────
+  deploy-lambda:
+    name: Deploy Lambda → ${{ needs.changes.outputs.environment }}
+    runs-on: ubuntu-latest
+    needs: [changes, deploy-infra]
+    if: |
+      always() &&
+      github.event_name != 'pull_request' && (
+        needs.changes.outputs.services == 'true' ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'workflow_call'
+      ) &&
+      (needs.deploy-infra.result == 'success' || needs.deploy-infra.result == 'skipped')
+    environment: ${{ needs.changes.outputs.environment }}
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install workspace deps
+        run: npm ci
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Lint
+        run: npm run lint
+        working-directory: apps/docs-api
+
+      - name: Test
+        run: npm run test
+        working-directory: apps/docs-api
+
+      - name: Build Lambda (production bundle)
+        run: npm run build:lambda:prod
+        working-directory: apps/docs-api
+
+      - name: Run migrations
+        run: npm run migrate
+        working-directory: apps/docs-api
+
+      - name: Package Lambda artifact
+        # esbuild produces a single self-contained bundle — zip only that file.
+        run: cd apps/docs-api/dist && zip ../../../deploy.zip index.js
+
+      - name: Report artifact size
+        run: |
+          SIZE=$(stat -c%s deploy.zip 2>/dev/null || stat -f%z deploy.zip)
+          echo "deploy.zip → $(echo "scale=2; $SIZE/1048576" | bc) MB"
+
+      - name: Deploy to AWS Lambda
+        env:
+          ENV: ${{ needs.changes.outputs.environment }}
+        run: |
+          FUNCTION_NAME="ficct-boutique-${ENV}-function"
+          for i in $(seq 1 5); do
+            aws lambda update-function-code \
+              --function-name "$FUNCTION_NAME" \
+              --zip-file fileb://deploy.zip && break
+            if [ "$i" -eq 5 ]; then echo "❌ Max retries reached." && exit 1; fi
+            echo "Retrying in 10s… (attempt $i/5)"
+            sleep 10
+          done
+          echo "✅ Lambda updated: $FUNCTION_NAME"
+
+  # ─── 5. Post-deploy health check ─────────────────────────────────────────────
+  health:
+    name: Health check
+    runs-on: ubuntu-latest
+    needs: [changes, deploy-infra, deploy-lambda]
+    if: |
+      always() && !cancelled() &&
+      (needs.deploy-infra.result == 'success' || needs.deploy-lambda.result == 'success')
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Get API endpoint
+        id: endpoint
+        run: |
+          URL=$(aws cloudformation describe-stacks \
+            --stack-name ${{ needs.changes.outputs.stack_name }} \
+            --query 'Stacks[0].Outputs[?OutputKey==`ApiEndpoint`].OutputValue' \
+            --output text)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "🚀 API endpoint: $URL"
+
+      - name: Wait for Lambda cold-start
+        run: sleep 5
+
+      - name: GET /health
+        run: |
+          URL="${{ steps.endpoint.outputs.url }}"
+          for i in 1 2 3; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/health")
+            echo "Attempt $i → HTTP $STATUS"
+            [[ "$STATUS" == "200" ]] && echo "✅ Health check passed." && exit 0
+            sleep 10
+          done
+          echo "❌ Health endpoint unreachable." && exit 1
+
+  # ─── 6. Tag & GitHub Release (prod only) ─────────────────────────────────────
+  tag-release:
+    name: Tag & Release
+    runs-on: ubuntu-latest
+    needs: [changes, health]
+    if: needs.changes.outputs.environment == 'prod' && needs.health.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.tag_name }}" ]]; then
+            TAG="${{ inputs.tag_name }}"
+            git tag "$TAG" && git push origin "$TAG"
+          else
+            LAST=$(git tag -l 'v*' --sort=-version:refname | head -1)
+            if [[ -z "$LAST" ]]; then TAG="v1.0.0"
+            else
+              MAJOR=$(echo "$LAST" | sed 's/^v//' | cut -d. -f1)
+              MINOR=$(echo "$LAST" | cut -d. -f2)
+              TAG="v${MAJOR}.$((MINOR + 1)).0"
+            fi
+            git tag "$TAG" && git push origin "$TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          PREV=$(git tag -l 'v*' --sort=-version:refname | grep -v "^${TAG}$" | head -1)
+          if [[ -z "$PREV" ]]; then
+            LOG=$(git log --pretty=format:"- %s (%h)" --no-merges | head -30)
+          else
+            LOG=$(git log "${PREV}..${TAG}" --pretty=format:"- %s (%h)" --no-merges)
+          fi
+          { echo "log<<EOF"; echo "$LOG"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" \
+            --title "${{ steps.tag.outputs.tag }}" \
+            --notes "## Changes
+          ${{ steps.changelog.outputs.log }}
+
+          ## Infrastructure
+          - Stack: \`${{ needs.changes.outputs.stack_name }}\`
+          - Region: \`us-east-1\`
+          - Commit: \`${{ github.sha }}\`"
