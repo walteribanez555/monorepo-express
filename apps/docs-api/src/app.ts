@@ -48,7 +48,7 @@ export function createApp(): Express {
   );
 
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'ficct-docs' });
+    res.json({ status: 'ok', service: 'ficct-docs-help' });
   });
 
   app.use('/api/v1/documents', documentRouter);
