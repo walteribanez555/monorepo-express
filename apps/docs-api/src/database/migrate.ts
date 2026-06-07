@@ -1,8 +1,17 @@
+import 'dotenv/config';
 import { readFileSync, readdirSync } from 'fs';
 import path from 'path';
 import { Client } from 'pg';
-import { config } from '../config';
-import { logger } from '../shared/logger';
+import pino from 'pino';
+
+// Standalone — only needs DATABASE_URL, not the full app config.
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  console.error('DATABASE_URL is required');
+  process.exit(1);
+}
+
+const logger = pino({ base: { service: 'migrate' } });
 
 async function ensureMigrationsTable(client: Client): Promise<void> {
   await client.query(`
@@ -24,7 +33,7 @@ async function main(): Promise<void> {
     .filter((f) => f.endsWith('.sql'))
     .sort();
 
-  const client = new Client({ connectionString: config.databaseUrl });
+  const client = new Client({ connectionString: DATABASE_URL });
   await client.connect();
   try {
     await ensureMigrationsTable(client);
