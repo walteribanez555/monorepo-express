@@ -100,6 +100,10 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
 
+      - name: Resolve AWS account ID
+        if: github.event_name != 'pull_request'
+        run: echo "AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)" >> $GITHUB_ENV
+
       - name: CDK drift check
         id: drift
         if: github.event_name != 'pull_request'
@@ -199,6 +203,9 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
 
+      - name: Resolve AWS account ID
+        run: echo "AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)" >> $GITHUB_ENV
+
       # Populate secret BEFORE CDK deploy so CloudFormation resolves real values.
       # Only truly sensitive values live here — CORS and LOG_LEVEL have defaults in the stack.
       - name: Create or update app secret in Secrets Manager
@@ -228,8 +235,6 @@ jobs:
 
       - name: Ensure shared stack is deployed
         working-directory: infra
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
           STATUS=$(aws cloudformation describe-stacks \
             --stack-name FicctBoutiqueSharedStack \
@@ -248,8 +253,6 @@ jobs:
 
       - name: CDK deploy ${{ needs.changes.outputs.stack_name }}
         working-directory: infra
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
           npx cdk deploy ${{ needs.changes.outputs.stack_name }} \
             -c environment=${{ needs.changes.outputs.environment }} \

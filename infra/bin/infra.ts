@@ -9,14 +9,14 @@ const app = new cdk.App();
 const environment = (app.node.tryGetContext('environment') as string) || 'dev';
 
 const AWS_ACCOUNT =
-  process.env.AWS_ACCOUNT_ID ??
-  process.env.CDK_DEFAULT_ACCOUNT ??
+  process.env.AWS_ACCOUNT_ID ||
+  process.env.CDK_DEFAULT_ACCOUNT ||
   (() => {
     throw new Error(
       'AWS account not resolved — set AWS_ACCOUNT_ID or configure AWS credentials.',
     );
   })();
-const AWS_REGION = process.env.CDK_DEFAULT_REGION ?? 'us-east-1';
+const AWS_REGION = process.env.CDK_DEFAULT_REGION || 'us-east-1';
 
 // ─── Shared resources (deployed once, region-wide) ────────────────────────────
 new SharedResourcesStack(app, 'FicctBoutiqueSharedStack', {
